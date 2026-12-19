@@ -1,7 +1,9 @@
 """Puts 20 real Rust libraries, unchanged, through Rattle. Needs RATTLE_HOME, cargo and hiss.
 
 For each: does Rattle compile it, does a small program that uses it print what rustc's does, and is the
-whole thing proved? "Proved" is only what hiss calls PROVED, which is the compiler's own verdict.
+whole thing proved? "Proved" means that the compiler's verdict step passed for that program, over the whole
+library. hiss also proves a library's own #[cfg(test)] code, which often needs other packages. A failure
+there is shown in its own column and doesn't count against the library.
 """
 import json, os, pathlib, re, shutil, subprocess, time
 
@@ -46,34 +48,38 @@ for p in sorted(meta["packages"], key=lambda p: p["name"]):
            "CARGO_PKG_VERSION_MAJOR": v[0], "CARGO_PKG_VERSION_MINOR": v[1], "CARGO_PKG_VERSION_PATCH": v[2]}
     (dep / "Hiss.toml").write_text(
         f'[package]\nname = "{name}"\nkind = "lib"\n\n[dependencies]\nstd = {{ toolchain = true }}\n\n[build]\n'
-        f'edition = "{lib["edition"]}"\nfeatures = {toml(features[p["id"]])}\n'
+        f'edition = "{lib["edition"]}"\nconst-eval = true\nfeatures = {toml(features[p["id"]])}\n'
         f'env = {{ {", ".join(f"{k} = {toml(x)}" for k, x in env.items())} }}\n')
     (app / "src").mkdir()
     shutil.copy(here / f"src/bin/{name}.rs", app / "src/main.rs")
     (app / "Hiss.toml").write_text(
         f'[package]\nname = "use_{name}"\nkind = "bin"\n\n[dependencies]\nstd = {{ toolchain = true }}\n'
-        f'{name} = {{ path = "lib" }}\n\n[build]\nedition = "2021"\n')
+        f'{name} = {{ path = "lib" }}\n\n[build]\nedition = "2021"\nconst-eval = true\n')
 
     want = subprocess.check_output([here / f"target/debug/{name}"]).decode()
     start = time.time()
     status, text = run(["hiss", "build", "--unproved", "-j", "2"], app, f"{name}.build.log")
-    compiles, same, proved = status == 0, None, None
+    compiles, same, proved, tests = status == 0, None, None, None
     if compiles:
         program = app / f"target/dev/use_{name}"
         same = program.exists() and run([program], app, limit=20)[1] == want
         status, text = run(["hiss", "prove", "-j", "2"], app, f"{name}.prove.log")
-        proved = status == 0 and "result: PROVED" in text
+        # hiss publishes the program only from a verdict step that passed.
+        proved = f"Publishing use_{name} (publish)" in text
+        tests = status == 0 and "result: PROVED" in text
+        # Errors about the library itself, without those from steps on its tests.
+        text = re.sub(r"--- output of the \w+ step of `\w+\.tests`.*?--- end of output ---", "", text, flags=re.S)
     errors = re.findall(r"^error(?:\[[^\]]*\])?: (.*)", text, re.M)
-    rows.append(dict(name=p["name"], version=p["version"], compiles=compiles, same=same, proved=proved,
+    rows.append(dict(name=p["name"], version=p["version"], compiles=compiles, same=same, proved=proved, tests=tests,
                      status=status, errors=len(errors), first=errors[0][:200] if errors else "",
                      seconds=round(time.time() - start)))
     print(json.dumps(rows[-1]), flush=True)
 
 yes = {True: "yes", False: "no", None: "-"}
-table = ["| Library | Compiles | Same output | Proved | Errors | First error | Time |", "|---|---|---|---|---|---|---|"]
+table = ["| Library | Compiles | Same output | Proved | Its tests too | Errors | First error | Time |", "|---|---|---|---|---|---|---|---|"]
 for r in rows:
     first = r["first"].replace("|", "\\|")
-    table.append(f'| {r["name"]} {r["version"]} | {yes[r["compiles"]]} | {yes[r["same"]]} | {yes[r["proved"]]} '
+    table.append(f'| {r["name"]} {r["version"]} | {yes[r["compiles"]]} | {yes[r["same"]]} | {yes[r["proved"]]} | {yes[r["tests"]]} '
                  f'| {r["errors"]} | {first} | {r["seconds"]}s |')
 count = lambda k: sum(bool(r[k]) for r in rows)
 table.append(f'\n{len(rows)} libraries: {count("compiles")} compile, {count("same")} print the same, {count("proved")} proved.')
