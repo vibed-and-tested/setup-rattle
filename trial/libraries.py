@@ -1,0 +1,86 @@
+"""Puts 20 real Rust libraries, unchanged, through Rattle. Needs RATTLE_HOME, cargo and hiss.
+
+For each: does Rattle compile it, does a small program that uses it print what rustc's does, and is the
+whole thing proved? "Proved" is only what hiss calls PROVED, which is the compiler's own verdict.
+"""
+import json, os, pathlib, re, shutil, subprocess, time
+
+here = pathlib.Path(__file__).parent / "libraries"
+work, logs = here / "work", here / "work/logs"
+shutil.rmtree(work, ignore_errors=True)
+logs.mkdir(parents=True)
+
+
+def run(args, cwd, log=None, limit=900):
+    try:
+        p = subprocess.run(args, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=limit)
+        status, text = p.returncode, p.stdout.decode(errors="replace")
+    except subprocess.TimeoutExpired as e:
+        status, text = "timeout", (e.stdout or b"").decode(errors="replace")
+    if log:
+        (logs / log).write_text(text)
+    return status, text
+
+
+def toml(value):
+    return json.dumps(value)
+
+
+assert run(["cargo", "build", "--locked"], here)[0] == 0
+meta = json.loads(subprocess.check_output(["cargo", "metadata", "--format-version", "1", "--locked"], cwd=here))
+features = {n["id"]: n["features"] for n in meta["resolve"]["nodes"]}
+rows = []
+for p in sorted(meta["packages"], key=lambda p: p["name"]):
+    if p["source"] is None:
+        continue
+    lib = next(t for t in p["targets"] if "lib" in t["kind"])
+    name = lib["name"].replace("-", "_")
+    root = pathlib.Path(lib["src_path"])
+    app, dep = work / name, work / name / "lib"
+    shutil.copytree(pathlib.Path(p["manifest_path"]).parent, dep)
+    if root.parent.name != "src":  # fnv keeps lib.rs beside its manifest, where hiss doesn't look.
+        (dep / "src").mkdir()
+        shutil.move(dep / root.name, dep / "src/lib.rs")
+    v = p["version"].split("+")[0].split(".")
+    env = {"CARGO_PKG_VERSION": p["version"], "CARGO_PKG_NAME": p["name"],
+           "CARGO_PKG_VERSION_MAJOR": v[0], "CARGO_PKG_VERSION_MINOR": v[1], "CARGO_PKG_VERSION_PATCH": v[2]}
+    (dep / "Hiss.toml").write_text(
+        f'[package]\nname = "{name}"\nkind = "lib"\n\n[dependencies]\nstd = {{ toolchain = true }}\n\n[build]\n'
+        f'edition = "{lib["edition"]}"\nfeatures = {toml(features[p["id"]])}\n'
+        f'env = {{ {", ".join(f"{k} = {toml(x)}" for k, x in env.items())} }}\n')
+    (app / "src").mkdir()
+    shutil.copy(here / f"src/bin/{name}.rs", app / "src/main.rs")
+    (app / "Hiss.toml").write_text(
+        f'[package]\nname = "use_{name}"\nkind = "bin"\n\n[dependencies]\nstd = {{ toolchain = true }}\n'
+        f'{name} = {{ path = "lib" }}\n\n[build]\nedition = "2021"\n')
+
+    want = subprocess.check_output([here / f"target/debug/{name}"]).decode()
+    start = time.time()
+    status, text = run(["hiss", "build", "--unproved", "-j", "2"], app, f"{name}.build.log")
+    compiles, same, proved = status == 0, None, None
+    if compiles:
+        program = app / f"target/dev/use_{name}"
+        same = program.exists() and run([program], app, limit=20)[1] == want
+        status, text = run(["hiss", "prove", "-j", "2"], app, f"{name}.prove.log")
+        proved = status == 0 and "result: PROVED" in text
+    errors = re.findall(r"^error(?:\[[^\]]*\])?: (.*)", text, re.M)
+    rows.append(dict(name=p["name"], version=p["version"], compiles=compiles, same=same, proved=proved,
+                     status=status, errors=len(errors), first=errors[0][:200] if errors else "",
+                     seconds=round(time.time() - start)))
+    print(json.dumps(rows[-1]), flush=True)
+
+yes = {True: "yes", False: "no", None: "-"}
+table = ["| Library | Compiles | Same output | Proved | Errors | First error | Time |", "|---|---|---|---|---|---|---|"]
+for r in rows:
+    first = r["first"].replace("|", "\\|")
+    table.append(f'| {r["name"]} {r["version"]} | {yes[r["compiles"]]} | {yes[r["same"]]} | {yes[r["proved"]]} '
+                 f'| {r["errors"]} | {first} | {r["seconds"]}s |')
+count = lambda k: sum(bool(r[k]) for r in rows)
+table.append(f'\n{len(rows)} libraries: {count("compiles")} compile, {count("same")} print the same, {count("proved")} proved.')
+print("\n".join(table))
+if "GITHUB_STEP_SUMMARY" in os.environ:
+    open(os.environ["GITHUB_STEP_SUMMARY"], "a").write("\n".join(table) + "\n")
+for r in rows:
+    if not r["proved"]:
+        kind = "prove" if r["compiles"] else "build"
+        print(f'\n=== {r["name"]} ({kind}, {r["status"]})\n' + (logs / f'{r["name"].replace("-", "_")}.{kind}.log').read_text()[:3500])

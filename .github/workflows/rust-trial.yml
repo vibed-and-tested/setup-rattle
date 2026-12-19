@@ -5,10 +5,25 @@ on:
 permissions:
   contents: read
 jobs:
-  trial:
+  programs:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: ./
       - run: bash trial/run.sh
+
+  libraries:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./
+      - name: Build hiss, pinned to a commit
+        run: cargo install --locked --git https://github.com/mikamika06/hiss --rev f31ae46e721a9659d8c1d748b645a3588eab6870
+      - run: python3 trial/libraries.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: logs
+          path: trial/libraries/work/logs
